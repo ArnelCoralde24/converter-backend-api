@@ -78,6 +78,11 @@ def build_ydl_opts(base_opts: dict) -> dict:
     cookiefile = resolve_cookiefile()
     if cookiefile:
         opts["cookiefile"] = cookiefile
+    existing_args = dict(opts.get("extractor_args") or {})
+    yt_args = dict(existing_args.get("youtube") or {})
+    yt_args.setdefault("player_client", ["web", "mweb", "tv_embedded"])
+    existing_args["youtube"] = yt_args
+    opts["extractor_args"] = existing_args
     return opts
 
 
@@ -143,6 +148,7 @@ def extract_ytdlp_info(url: str):
         "no_warnings": True,
         "skip_download": True,
         "noplaylist": True,
+        "format": "best",
     })
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         return ydl.extract_info(url, download=False)
@@ -235,7 +241,7 @@ def download_media(url: str, format: str = "mp4", quality: str = "max", backgrou
         ext = "mp3"
     else:
         base_opts = {
-            "format": "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
+            "format": "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/bestvideo+bestaudio/best",
             "outtmpl": output_template,
             "noplaylist": True,
             "quiet": True,
