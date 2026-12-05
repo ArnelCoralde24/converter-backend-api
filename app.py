@@ -2,7 +2,6 @@ import os
 import re
 import uuid
 import glob
-import base64
 import httpx
 import yt_dlp
 from urllib.parse import quote
@@ -22,7 +21,6 @@ api.add_middleware(
 
 DOWNLOAD_DIR = "/tmp/downloads"
 os.makedirs(DOWNLOAD_DIR, exist_ok=True)
-RUNTIME_COOKIE_PATH = "/tmp/yt_cookies.txt"
 
 
 class MediaRequest(BaseModel):
@@ -39,57 +37,21 @@ def remove_file(path: str):
         pass
 
 
-def resolve_cookiefile() -> str | None:
-    candidate_paths = [
-        os.getenv("YTDLP_COOKIES_PATH", "").strip(),
-        "/etc/secrets/cookies.txt",
-        "cookies.txt",
-    ]
-    for path in candidate_paths:
-        if path and os.path.isfile(path) and os.path.getsize(path) > 0:
-            return path
-
-    raw_cookies = os.getenv("YOUTUBE_COOKIES", "").strip()
-    if not raw_cookies:
-        return None
-
-    content = raw_cookies
-    if not raw_cookies.lstrip().startswith("# Netscape") and "\t" not in raw_cookies:
-        try:
-            decoded = base64.b64decode(raw_cookies, validate=True).decode("utf-8", errors="ignore")
-            if "# Netscape" in decoded or "youtube.com" in decoded:
-                content = decoded
-        except Exception:
-            pass
-
-    try:
-        with open(RUNTIME_COOKIE_PATH, "w", encoding="utf-8") as f:
-            f.write(content)
-        if os.path.isfile(RUNTIME_COOKIE_PATH) and os.path.getsize(RUNTIME_COOKIE_PATH) > 0:
-            return RUNTIME_COOKIE_PATH
-    except Exception:
-        return None
-
-    return None
-
-
-def build_ydl_opts(base_opts: dict, clients: list[str] | None = None) -> dict:
-    opts = dict(base_opts)
-    cookiefile = resolve_cookiefile()
-    if cookiefile:
-        opts["cookiefile"] = cookiefile
-    existing_args = dict(opts.get("extractor_args") or {})
-    yt_args = dict(existing_args.get("youtube") or {})
-    yt_args["player_client"] = clients or ["android", "web", "mweb"]
-    existing_args["youtube"] = yt_args
-    opts["extractor_args"] = existing_args
-    return opts
-
-
 def get_base_url(request: Request) -> str:
     proto = request.headers.get("x-forwarded-proto", request.url.scheme)
     host = request.headers.get("x-forwarded-host", request.url.netloc)
     return f"{proto}://{host}"
+
+
+def extract_youtube_id(url: str) -> str:
+    patterns = [
+        r"(?:v=|/v/|/embed/|/shorts/|youtu\.be/)([A-Za-z0-9_-]{11})",
+    ]
+    for pat in patterns:
+        m = re.search(pat, url)
+        if m:
+            return m.group(1)
+    return ""
 
 
 async def fetch_tiktok_tikwm(url: str, base_url: str):
@@ -142,19 +104,87 @@ async def fetch_tiktok_tikwm(url: str, base_url: str):
     }
 
 
+async def fetch_youtube_fallback_info(url: str, base_url: str):
+    vid = extract_youtube_id(url)
+    encoded_url = quote(url, safe="")
+    title = f"YouTube_{vid}" if vid else "YouTube_Media"
+    thumbnail = f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg" if vid else None
+
+    try:
+        async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
+            oembed_resp = await client.get(
+                "https://www.youtube.com/oembed",
+                params={"url": url, "format": "json"},
+            )
+            if oembed_resp.status_code == 200:
+                oembed = oembed_resp.json()
+                title = oembed.get("title") or title
+                thumbnail = oembed.get("thumbnail_url") or thumbnail
+    except Exception:
+        pass
+
+    cobalt_instances = [
+        os.getenv("COBALT_API_URL", "").strip().rstrip("/"),
+        "https://api.cobalt.tools",
+    ]
+    mp4_direct = None
+    mp3_direct = None
+
+    for base in cobalt_instances:
+        if not base:
+            continue
+        try:
+            async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as client:
+                r_vid = await client.post(
+                    f"{base}/",
+                    headers={"Accept": "application/json", "Content-Type": "application/json"},
+                    json={"url": url, "videoQuality": "720"},
+                )
+                d_vid = r_vid.json()
+                if d_vid.get("url"):
+                    mp4_direct = f"{base_url}/api/proxy?media_url={quote(d_vid['url'], safe='')}&ext=mp4"
+
+                r_aud = await client.post(
+                    f"{base}/",
+                    headers={"Accept": "application/json", "Content-Type": "application/json"},
+                    json={"url": url, "downloadMode": "audio", "audioFormat": "mp3"},
+                )
+                d_aud = r_aud.json()
+                if d_aud.get("url"):
+                    mp3_direct = f"{base_url}/api/proxy?media_url={quote(d_aud['url'], safe='')}&ext=mp3"
+
+            if mp4_direct or mp3_direct:
+                break
+        except Exception:
+            continue
+
+    return {
+        "status": "success",
+        "platform": "youtube",
+        "id": vid,
+        "title": title,
+        "thumbnail": thumbnail,
+        "is_slideshow": False,
+        "mp4_url": mp4_direct or f"{base_url}/api/download?url={encoded_url}&format=mp4&quality=max",
+        "mp3_url": mp3_direct or f"{base_url}/api/download?url={encoded_url}&format=mp3&quality=max",
+        "image_urls": [],
+    }
+
+
 def extract_ytdlp_info(url: str):
     client_groups = [
-        ["android", "web", "mweb"],
-        ["mweb", "web", "tv_embedded"],
+        ["android_vr", "web", "mweb"],
+        ["tv_embedded", "web", "android"],
     ]
     last_err = None
     for clients in client_groups:
-        ydl_opts = build_ydl_opts({
+        ydl_opts = {
             "quiet": True,
             "no_warnings": True,
             "skip_download": True,
             "noplaylist": True,
-        }, clients=clients)
+            "extractor_args": {"youtube": {"player_client": clients}},
+        }
         try:
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                 return ydl.extract_info(url, download=False)
@@ -187,7 +217,7 @@ async def get_media_info(payload: MediaRequest, request: Request):
 
     try:
         info = extract_ytdlp_info(url)
-        vid = str(info.get("id") or "")
+        vid = str(info.get("id") or extract_youtube_id(url))
         title = info.get("title") or "Downloaded_Media"
         thumbnail = info.get("thumbnail")
         platform = "tiktok" if is_tiktok else "youtube"
@@ -205,6 +235,10 @@ async def get_media_info(payload: MediaRequest, request: Request):
             "image_urls": [],
         }
     except Exception as e:
+        if not is_tiktok:
+            fallback = await fetch_youtube_fallback_info(url, base_url)
+            if fallback and (fallback.get("title") or fallback.get("mp4_url") or fallback.get("mp3_url")):
+                return fallback
         raise HTTPException(status_code=500, detail=f"Failed to fetch media: {str(e)}")
 
 
@@ -252,8 +286,8 @@ def download_media(url: str, format: str = "mp4", quality: str = "max", backgrou
         ext = "mp4"
 
     client_groups = [
-        ["android", "web", "mweb"],
-        ["mweb", "web", "tv_embedded"],
+        ["android_vr", "web", "mweb"],
+        ["tv_embedded", "web", "android"],
     ]
 
     try:
@@ -261,12 +295,13 @@ def download_media(url: str, format: str = "mp4", quality: str = "max", backgrou
         last_err = None
         for clients in client_groups:
             for fmt in format_candidates:
-                ydl_opts = build_ydl_opts({
+                ydl_opts = {
                     "format": fmt,
                     "outtmpl": output_template,
                     "noplaylist": True,
                     "quiet": True,
-                }, clients=clients)
+                    "extractor_args": {"youtube": {"player_client": clients}},
+                }
                 try:
                     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                         info = ydl.extract_info(url, download=True)
