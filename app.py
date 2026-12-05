@@ -73,14 +73,14 @@ def resolve_cookiefile() -> str | None:
     return None
 
 
-def build_ydl_opts(base_opts: dict) -> dict:
+def build_ydl_opts(base_opts: dict, clients: list[str] | None = None) -> dict:
     opts = dict(base_opts)
     cookiefile = resolve_cookiefile()
     if cookiefile:
         opts["cookiefile"] = cookiefile
     existing_args = dict(opts.get("extractor_args") or {})
     yt_args = dict(existing_args.get("youtube") or {})
-    yt_args.setdefault("player_client", ["android", "web", "mweb"])
+    yt_args["player_client"] = clients or ["android", "web", "mweb"]
     existing_args["youtube"] = yt_args
     opts["extractor_args"] = existing_args
     return opts
@@ -143,14 +143,24 @@ async def fetch_tiktok_tikwm(url: str, base_url: str):
 
 
 def extract_ytdlp_info(url: str):
-    ydl_opts = build_ydl_opts({
-        "quiet": True,
-        "no_warnings": True,
-        "skip_download": True,
-        "noplaylist": True,
-    })
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        return ydl.extract_info(url, download=False)
+    client_groups = [
+        ["android", "web", "mweb"],
+        ["mweb", "web", "tv_embedded"],
+    ]
+    last_err = None
+    for clients in client_groups:
+        ydl_opts = build_ydl_opts({
+            "quiet": True,
+            "no_warnings": True,
+            "skip_download": True,
+            "noplaylist": True,
+        }, clients=clients)
+        try:
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                return ydl.extract_info(url, download=False)
+        except Exception as e:
+            last_err = e
+    raise last_err
 
 
 @api.get("/")
@@ -230,31 +240,50 @@ def download_media(url: str, format: str = "mp4", quality: str = "max", backgrou
     output_template = os.path.join(DOWNLOAD_DIR, f"{job_id}.%(ext)s")
 
     if format.lower() == "mp3":
-        base_opts = {
-            "format": "bestaudio/best",
-            "outtmpl": output_template,
-            "noplaylist": True,
-            "quiet": True,
-        }
+        format_candidates = ["bestaudio/best", "best"]
         media_type = "audio/mpeg"
         ext = "mp3"
     else:
-        base_opts = {
-            "format": "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/bestvideo+bestaudio/best",
-            "outtmpl": output_template,
-            "noplaylist": True,
-            "quiet": True,
-        }
+        format_candidates = [
+            "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/bestvideo+bestaudio/best",
+            "best",
+        ]
         media_type = "video/mp4"
         ext = "mp4"
 
-    ydl_opts = build_ydl_opts(base_opts)
+    client_groups = [
+        ["android", "web", "mweb"],
+        ["mweb", "web", "tv_embedded"],
+    ]
 
     try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=True)
-            raw_title = info.get("title") or "converter_media"
-            safe_title = re.sub(r"[^a-zA-Z0-9._ -]", "", raw_title).strip()[:50] or "converter_media"
+        info = None
+        last_err = None
+        for clients in client_groups:
+            for fmt in format_candidates:
+                ydl_opts = build_ydl_opts({
+                    "format": fmt,
+                    "outtmpl": output_template,
+                    "noplaylist": True,
+                    "quiet": True,
+                }, clients=clients)
+                try:
+                    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                        info = ydl.extract_info(url, download=True)
+                    last_err = None
+                    break
+                except Exception as e:
+                    last_err = e
+                    for f in glob.glob(os.path.join(DOWNLOAD_DIR, f"{job_id}.*")):
+                        remove_file(f)
+            if info is not None:
+                break
+
+        if info is None:
+            raise last_err or RuntimeError("Failed to download media")
+
+        raw_title = info.get("title") or "converter_media"
+        safe_title = re.sub(r"[^a-zA-Z0-9._ -]", "", raw_title).strip()[:50] or "converter_media"
 
         matched_files = glob.glob(os.path.join(DOWNLOAD_DIR, f"{job_id}.*"))
         if not matched_files:
