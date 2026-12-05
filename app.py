@@ -173,8 +173,8 @@ async def fetch_youtube_fallback_info(url: str, base_url: str):
 
 def extract_ytdlp_info(url: str):
     client_groups = [
-        ["android_vr", "web", "mweb"],
-        ["tv_embedded", "web", "android"],
+        ["web_safari", "web", "mweb"],
+        ["mweb", "web"],
     ]
     last_err = None
     for clients in client_groups:
@@ -286,8 +286,8 @@ def download_media(url: str, format: str = "mp4", quality: str = "max", backgrou
         ext = "mp4"
 
     client_groups = [
-        ["android_vr", "web", "mweb"],
-        ["tv_embedded", "web", "android"],
+        ["web_safari", "web", "mweb"],
+        ["mweb", "web"],
     ]
 
     try:
