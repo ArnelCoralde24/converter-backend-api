@@ -80,7 +80,7 @@ def build_ydl_opts(base_opts: dict) -> dict:
         opts["cookiefile"] = cookiefile
     existing_args = dict(opts.get("extractor_args") or {})
     yt_args = dict(existing_args.get("youtube") or {})
-    yt_args.setdefault("player_client", ["web", "mweb", "tv_embedded"])
+    yt_args.setdefault("player_client", ["android", "web", "mweb"])
     existing_args["youtube"] = yt_args
     opts["extractor_args"] = existing_args
     return opts
@@ -148,7 +148,6 @@ def extract_ytdlp_info(url: str):
         "no_warnings": True,
         "skip_download": True,
         "noplaylist": True,
-        "format": "best",
     })
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         return ydl.extract_info(url, download=False)
