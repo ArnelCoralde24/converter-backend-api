@@ -2,6 +2,7 @@ import os
 import re
 import uuid
 import glob
+import base64
 import httpx
 import yt_dlp
 from urllib.parse import quote
@@ -21,6 +22,7 @@ api.add_middleware(
 
 DOWNLOAD_DIR = "/tmp/downloads"
 os.makedirs(DOWNLOAD_DIR, exist_ok=True)
+RUNTIME_COOKIE_PATH = "/tmp/yt_cookies.txt"
 
 
 class MediaRequest(BaseModel):
@@ -35,6 +37,48 @@ def remove_file(path: str):
             os.remove(path)
     except Exception:
         pass
+
+
+def resolve_cookiefile() -> str | None:
+    candidate_paths = [
+        os.getenv("YTDLP_COOKIES_PATH", "").strip(),
+        "/etc/secrets/cookies.txt",
+        "cookies.txt",
+    ]
+    for path in candidate_paths:
+        if path and os.path.isfile(path) and os.path.getsize(path) > 0:
+            return path
+
+    raw_cookies = os.getenv("YOUTUBE_COOKIES", "").strip()
+    if not raw_cookies:
+        return None
+
+    content = raw_cookies
+    if not raw_cookies.lstrip().startswith("# Netscape") and "\t" not in raw_cookies:
+        try:
+            decoded = base64.b64decode(raw_cookies, validate=True).decode("utf-8", errors="ignore")
+            if "# Netscape" in decoded or "youtube.com" in decoded:
+                content = decoded
+        except Exception:
+            pass
+
+    try:
+        with open(RUNTIME_COOKIE_PATH, "w", encoding="utf-8") as f:
+            f.write(content)
+        if os.path.isfile(RUNTIME_COOKIE_PATH) and os.path.getsize(RUNTIME_COOKIE_PATH) > 0:
+            return RUNTIME_COOKIE_PATH
+    except Exception:
+        return None
+
+    return None
+
+
+def build_ydl_opts(base_opts: dict) -> dict:
+    opts = dict(base_opts)
+    cookiefile = resolve_cookiefile()
+    if cookiefile:
+        opts["cookiefile"] = cookiefile
+    return opts
 
 
 def get_base_url(request: Request) -> str:
@@ -94,12 +138,12 @@ async def fetch_tiktok_tikwm(url: str, base_url: str):
 
 
 def extract_ytdlp_info(url: str):
-    ydl_opts = {
+    ydl_opts = build_ydl_opts({
         "quiet": True,
         "no_warnings": True,
         "skip_download": True,
         "noplaylist": True,
-    }
+    })
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         return ydl.extract_info(url, download=False)
 
@@ -181,7 +225,7 @@ def download_media(url: str, format: str = "mp4", quality: str = "max", backgrou
     output_template = os.path.join(DOWNLOAD_DIR, f"{job_id}.%(ext)s")
 
     if format.lower() == "mp3":
-        ydl_opts = {
+        base_opts = {
             "format": "bestaudio/best",
             "outtmpl": output_template,
             "noplaylist": True,
@@ -190,7 +234,7 @@ def download_media(url: str, format: str = "mp4", quality: str = "max", backgrou
         media_type = "audio/mpeg"
         ext = "mp3"
     else:
-        ydl_opts = {
+        base_opts = {
             "format": "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
             "outtmpl": output_template,
             "noplaylist": True,
@@ -198,6 +242,8 @@ def download_media(url: str, format: str = "mp4", quality: str = "max", backgrou
         }
         media_type = "video/mp4"
         ext = "mp4"
+
+    ydl_opts = build_ydl_opts(base_opts)
 
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
