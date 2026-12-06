@@ -111,7 +111,7 @@ async def fetch_youtube_fallback_info(url: str, base_url: str):
     thumbnail = f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg" if vid else None
 
     try:
-        async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
+        async with httpx.AsyncClient(timeout=10.0, follow_redirects=True) as client:
             oembed_resp = await client.get(
                 "https://www.youtube.com/oembed",
                 params={"url": url, "format": "json"},
@@ -123,20 +123,15 @@ async def fetch_youtube_fallback_info(url: str, base_url: str):
     except Exception:
         pass
 
-    cobalt_instances = [
-        os.getenv("COBALT_API_URL", "").strip().rstrip("/"),
-        "https://api.cobalt.tools",
-    ]
+    custom_cobalt = os.getenv("COBALT_API_URL", "").strip().rstrip("/")
     mp4_direct = None
     mp3_direct = None
 
-    for base in cobalt_instances:
-        if not base:
-            continue
+    if custom_cobalt:
         try:
-            async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as client:
+            async with httpx.AsyncClient(timeout=12.0, follow_redirects=True) as client:
                 r_vid = await client.post(
-                    f"{base}/",
+                    f"{custom_cobalt}/",
                     headers={"Accept": "application/json", "Content-Type": "application/json"},
                     json={"url": url, "videoQuality": "720"},
                 )
@@ -145,18 +140,15 @@ async def fetch_youtube_fallback_info(url: str, base_url: str):
                     mp4_direct = f"{base_url}/api/proxy?media_url={quote(d_vid['url'], safe='')}&ext=mp4"
 
                 r_aud = await client.post(
-                    f"{base}/",
+                    f"{custom_cobalt}/",
                     headers={"Accept": "application/json", "Content-Type": "application/json"},
                     json={"url": url, "downloadMode": "audio", "audioFormat": "mp3"},
                 )
                 d_aud = r_aud.json()
                 if d_aud.get("url"):
                     mp3_direct = f"{base_url}/api/proxy?media_url={quote(d_aud['url'], safe='')}&ext=mp3"
-
-            if mp4_direct or mp3_direct:
-                break
         except Exception:
-            continue
+            pass
 
     return {
         "status": "success",
@@ -172,25 +164,15 @@ async def fetch_youtube_fallback_info(url: str, base_url: str):
 
 
 def extract_ytdlp_info(url: str):
-    client_groups = [
-        ["web_safari", "web", "mweb"],
-        ["mweb", "web"],
-    ]
-    last_err = None
-    for clients in client_groups:
-        ydl_opts = {
-            "quiet": True,
-            "no_warnings": True,
-            "skip_download": True,
-            "noplaylist": True,
-            "extractor_args": {"youtube": {"player_client": clients}},
-        }
-        try:
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                return ydl.extract_info(url, download=False)
-        except Exception as e:
-            last_err = e
-    raise last_err
+    ydl_opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "skip_download": True,
+        "noplaylist": True,
+        "extractor_args": {"youtube": {"player_client": ["web_safari", "web", "mweb"]}},
+    }
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        return ydl.extract_info(url, download=False)
 
 
 @api.get("/")
@@ -236,9 +218,7 @@ async def get_media_info(payload: MediaRequest, request: Request):
         }
     except Exception as e:
         if not is_tiktok:
-            fallback = await fetch_youtube_fallback_info(url, base_url)
-            if fallback and (fallback.get("title") or fallback.get("mp4_url") or fallback.get("mp3_url")):
-                return fallback
+            return await fetch_youtube_fallback_info(url, base_url)
         raise HTTPException(status_code=500, detail=f"Failed to fetch media: {str(e)}")
 
 
