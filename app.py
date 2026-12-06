@@ -46,12 +46,23 @@ def get_base_url(request: Request) -> str:
 def extract_youtube_id(url: str) -> str:
     patterns = [
         r"(?:v=|/v/|/embed/|/shorts/|youtu\.be/)([A-Za-z0-9_-]{11})",
+        r"^([A-Za-z0-9_-]{11})(?:[?&].*)?$",
     ]
     for pat in patterns:
-        m = re.search(pat, url)
+        m = re.search(pat, url.strip())
         if m:
             return m.group(1)
     return ""
+
+
+def normalize_media_url(raw_url: str) -> str:
+    cleaned = raw_url.strip()
+    if cleaned.startswith(("http://", "https://")):
+        return cleaned
+    vid = extract_youtube_id(cleaned)
+    if vid:
+        return f"https://www.youtube.com/watch?v={vid}"
+    return cleaned
 
 
 async def fetch_tiktok_tikwm(url: str, base_url: str):
@@ -105,8 +116,9 @@ async def fetch_tiktok_tikwm(url: str, base_url: str):
 
 
 async def fetch_youtube_fallback_info(url: str, base_url: str):
-    vid = extract_youtube_id(url)
-    encoded_url = quote(url, safe="")
+    normalized_url = normalize_media_url(url)
+    vid = extract_youtube_id(normalized_url)
+    encoded_url = quote(normalized_url, safe="")
     title = f"YouTube_{vid}" if vid else "YouTube_Media"
     thumbnail = f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg" if vid else None
 
@@ -114,7 +126,7 @@ async def fetch_youtube_fallback_info(url: str, base_url: str):
         async with httpx.AsyncClient(timeout=10.0, follow_redirects=True) as client:
             oembed_resp = await client.get(
                 "https://www.youtube.com/oembed",
-                params={"url": url, "format": "json"},
+                params={"url": normalized_url, "format": "json"},
             )
             if oembed_resp.status_code == 200:
                 oembed = oembed_resp.json()
@@ -133,7 +145,7 @@ async def fetch_youtube_fallback_info(url: str, base_url: str):
                 r_vid = await client.post(
                     f"{custom_cobalt}/",
                     headers={"Accept": "application/json", "Content-Type": "application/json"},
-                    json={"url": url, "videoQuality": "720"},
+                    json={"url": normalized_url, "videoQuality": "720"},
                 )
                 d_vid = r_vid.json()
                 if d_vid.get("url"):
@@ -142,7 +154,7 @@ async def fetch_youtube_fallback_info(url: str, base_url: str):
                 r_aud = await client.post(
                     f"{custom_cobalt}/",
                     headers={"Accept": "application/json", "Content-Type": "application/json"},
-                    json={"url": url, "downloadMode": "audio", "audioFormat": "mp3"},
+                    json={"url": normalized_url, "downloadMode": "audio", "audioFormat": "mp3"},
                 )
                 d_aud = r_aud.json()
                 if d_aud.get("url"):
@@ -164,6 +176,7 @@ async def fetch_youtube_fallback_info(url: str, base_url: str):
 
 
 def extract_ytdlp_info(url: str):
+    target_url = normalize_media_url(url)
     ydl_opts = {
         "quiet": True,
         "no_warnings": True,
@@ -172,7 +185,7 @@ def extract_ytdlp_info(url: str):
         "extractor_args": {"youtube": {"player_client": ["web_safari", "web", "mweb"]}},
     }
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        return ydl.extract_info(url, download=False)
+        return ydl.extract_info(target_url, download=False)
 
 
 @api.get("/")
@@ -182,10 +195,11 @@ def health_check():
 
 @api.post("/api/info")
 async def get_media_info(payload: MediaRequest, request: Request):
-    url = payload.url.strip()
-    if not url:
+    raw_url = payload.url.strip()
+    if not raw_url:
         raise HTTPException(status_code=400, detail="URL is required")
 
+    url = normalize_media_url(raw_url)
     base_url = get_base_url(request)
     is_tiktok = "tiktok.com" in url.lower()
 
@@ -250,6 +264,7 @@ async def proxy_media(media_url: str, ext: str = "mp4"):
 
 @api.get("/api/download")
 def download_media(url: str, format: str = "mp4", quality: str = "max", background_tasks: BackgroundTasks = None):
+    target_url = normalize_media_url(url)
     job_id = str(uuid.uuid4())
     output_template = os.path.join(DOWNLOAD_DIR, f"{job_id}.%(ext)s")
 
@@ -284,7 +299,7 @@ def download_media(url: str, format: str = "mp4", quality: str = "max", backgrou
                 }
                 try:
                     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                        info = ydl.extract_info(url, download=True)
+                        info = ydl.extract_info(target_url, download=True)
                     last_err = None
                     break
                 except Exception as e:
